@@ -29,8 +29,9 @@
   auto-indent, find and replace, and comment toggling.
 - **Build and run** programs for AArch64, ARM 32-bit, x86, and x86_64 using
   GNU assemblers/linkers and QEMU.
-- **Debug** with GDB: step through instructions, set source breakpoints, and
-  inspect registers, memory, stack words, and disassembly.
+- **Debug** with GDB: step or continue, pause execution, set source or symbol
+  breakpoints, inspect registers, memory, stack words, and disassembly, or enter
+  GDB commands in the built-in console.
 - **Customize** the editor with Light, Dark, Yellow, and Pink themes, plus
   adjustable fonts and tab width.
 - **Use the Terminal** to run shell commands in the workbench, create multiple
@@ -77,6 +78,12 @@ Open a source file directly:
 ./app path/to/program.s
 ```
 
+You can also open a supported precompiled ELF executable (`AArch64`, `ARM
+32-bit`, `x86`, or `x86_64`). The workbench detects its architecture and shows
+static disassembly in the **Disassembly** tab. **Run** and **Build + Debug**
+execute the selected binary under QEMU without rebuilding it. This provides
+assembly-level inspection rather than Ghidra-style decompiled C.
+
 The launcher starts the workbench in the background. On first launch, it opens
 the bundled `template.s`; later launches restore your last source file and
 preferences.
@@ -90,6 +97,9 @@ preferences.
 | **Build + Debug** | Starts QEMU and GDB for instruction-level debugging. |
 | **Step** | Advances one machine instruction. |
 
+**Continue** advances instructions under GDB/QEMU so **Pause** can stop after
+the current instruction.
+
 Select **Link with libc** before building to link the source through the
 target's GCC driver with static libc. This supports standard library calls
 without changing the existing system-call assembly build mode. For AArch64,
@@ -101,9 +111,26 @@ register panel shows values and condition flags; the Memory inspector reads
 memory from a register, label, or address; and the Stack view shows 32
 32-bit words from the current stack pointer.
 
+Set the Memory inspector's **Bytes** value to read between 1 byte and 64 KiB;
+the stack panel remains a focused 32-word view. Horizontal scrollbars keep
+long source lines, register values, memory rows, and console output accessible.
+When a range reaches unreadable memory, the inspector reports the number of
+bytes GDB could actually read.
+
+Use **Breakpoint…** to stop at a function, label, or address (for example
+`main` or `*0x400800`). The **GDB Console** accepts standard single-line GDB
+commands such as `info registers`, `break main`, `watch variable`, and
+`x/16gx $sp`; console commands and their output remain visible in the tab.
+Command history keeps the most recent 100 entries.
+
 Supported targets are **AArch64**, **ARM 32-bit**, **x86 (32-bit)**, and
 **x86_64**. Use assembly syntax and system calls appropriate to the selected
 target.
+
+Precompiled files must be little-endian ELF executables for one of those
+targets. Static disassembly uses the corresponding GNU `objdump`; execution
+uses the corresponding QEMU user-mode emulator. Disassembly has a 60-second
+timeout that reports an error instead of silently truncating output.
 
 ## Editor and preferences
 
@@ -120,6 +147,7 @@ $XDG_CONFIG_HOME/aarch64-assembly-workbench/settings.json
 
 If `XDG_CONFIG_HOME` is not set, the default location is
 `~/.config/aarch64-assembly-workbench/settings.json`.
+The recent-file list keeps up to 10 entries.
 
 ### Terminal
 
@@ -128,7 +156,8 @@ shell (Bash by default).
 Use **New Terminal** to add a session, **Split Right** or **Split Down** to
 choose the split direction, and **Close Terminal** to stop the active session.
 ANSI styling is not rendered, and full-screen terminal applications that
-require advanced cursor control are not supported.
+require advanced cursor control are not supported. Scrollbars let you browse
+terminal history and long output lines.
 
 ### Keyboard shortcuts
 
@@ -146,10 +175,11 @@ require advanced cursor control are not supported.
 
 Click **Check Updates** to look for the latest stable release. When one is
 available, the app verifies and installs the updated program and icon, then
-restarts. The app directory must be writable.
+restarts. The download is limited to 2 MiB, and the app directory must be
+writable.
 
 To publish a release, update `APP_VERSION` in `app.py` and push a matching tag
-(for example, `v0.2.0`). GitHub Actions creates the release with the ZIP
+(for example, `v1.0.2`). GitHub Actions creates the release with the ZIP
 package as its only downloadable asset.
 
 ## License

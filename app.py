@@ -31,13 +31,14 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 AUTOSAVE_DELAY_MS = 800
 RECENT_FILE_LIMIT = 10
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 UPDATE_API_URL = "https://api.github.com/repos/SoumyaOk4-4/assembly-workbench/releases/latest"
 UPDATE_DOWNLOAD_PREFIX = (
     "https://github.com/SoumyaOk4-4/assembly-workbench/releases/download/"
 )
 GITHUB_SOURCE_URL = "https://github.com/SoumyaOk4-4/assembly-workbench"
 MAX_UPDATE_FILE_BYTES = 2 * 1024 * 1024
+MAX_MEMORY_READ_BYTES = 64 * 1024
 APP_ICON_PATH = Path(__file__).resolve().with_name("assets") / "app-icon.png"
 FONT_FAMILIES = ("monospace", "DejaVu Sans Mono", "Liberation Mono", "Courier New")
 THEME_COLORS = {
@@ -131,6 +132,7 @@ TARGETS = {
         "libc_compiler": "aarch64-linux-gnu-gcc",
         "libc_compiler_args": ("-static",),
         "qemu": "qemu-aarch64",
+        "objdump": "aarch64-linux-gnu-objdump",
         "stack_pointer": "$sp",
     },
     "ARM 32-bit": {
@@ -141,6 +143,7 @@ TARGETS = {
         "libc_compiler": "arm-linux-gnueabihf-gcc",
         "libc_compiler_args": ("-static",),
         "qemu": "qemu-arm",
+        "objdump": "arm-linux-gnueabihf-objdump",
         "stack_pointer": "$sp",
     },
     "x86 (32-bit)": {
@@ -151,6 +154,7 @@ TARGETS = {
         "libc_compiler": "gcc",
         "libc_compiler_args": ("-m32", "-static"),
         "qemu": "qemu-i386",
+        "objdump": "objdump",
         "stack_pointer": "$esp",
     },
     "x86_64": {
@@ -161,6 +165,7 @@ TARGETS = {
         "libc_compiler": "gcc",
         "libc_compiler_args": ("-static",),
         "qemu": "qemu-x86_64",
+        "objdump": "objdump",
         "stack_pointer": "$rsp",
     },
 }
@@ -168,6 +173,33 @@ REGISTER_FILTER_ALIASES = {
     "AArch64": {"lr": ("lr", "x30")},
     "ARM 32-bit": {"lr": ("lr", "r14")},
 }
+ELF_MACHINES = {
+    3: ("x86 (32-bit)", 1),
+    40: ("ARM 32-bit", 1),
+    62: ("x86_64", 2),
+    183: ("AArch64", 2),
+}
+
+
+def detect_elf_target(path: Path) -> str:
+    with path.open("rb") as binary:
+        header = binary.read(20)
+    if len(header) < 20 or header[:4] != b"\x7fELF":
+        raise ValueError("The selected file is not an ELF executable.")
+    if header[4] not in (1, 2):
+        raise ValueError("The ELF file uses an unsupported class.")
+    if header[5] != 1:
+        raise ValueError("Only little-endian ELF executables are supported.")
+    elf_type, machine = struct.unpack_from("<HH", header, 16)
+    if elf_type not in (2, 3):
+        raise ValueError("The ELF file is not an executable.")
+    target = ELF_MACHINES.get(machine)
+    if target is None:
+        raise ValueError(f"Unsupported ELF machine type: {machine}.")
+    target_name, expected_class = target
+    if header[4] != expected_class:
+        raise ValueError(f"The ELF class does not match the {target_name} target.")
+    return target_name
 
 
 def parse_version(version: str) -> tuple[int, int, int]:
@@ -265,6 +297,10 @@ class AssemblyWorkbench:
         self.gdb_token = 0
         self.disassembly_capture_token: str | None = None
         self.disassembly_capture: list[str] = []
+        self.console_capture_token: str | None = None
+        self.console_capture: list[str] = []
+        self.gdb_console_history: list[str] = []
+        self.gdb_console_history_index = 0
         self.continue_mode = False
         self.pause_requested = False
         self.update_in_progress = False
@@ -284,6 +320,11 @@ class AssemblyWorkbench:
 
         self._build_ui()
         self._set_text(
+            self.gdb_console_output,
+            "Run Build + Debug, then enter GDB commands below. "
+            "For example: break main, info registers, watch variable.\n",
+        )
+        self._set_text(
             self.stack,
             "Memory inspection needs a Build + Debug session.\n"
             "Memory is read automatically from the stack pointer when execution stops.\n"
@@ -297,7 +338,7 @@ class AssemblyWorkbench:
         )
         self._apply_theme()
         self._apply_font()
-        self._load_source(source)
+        self._load_file(source)
         self._bind_shortcuts()
         if self.preferences_warning:
             self.status.configure(text=self.preferences_warning)
@@ -379,6 +420,10 @@ class AssemblyWorkbench:
         self.line_numbers.pack(side=tk.LEFT, fill=tk.Y)
         editor_scroll = ttk.Scrollbar(editor_body, orient=tk.VERTICAL)
         editor_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        editor_horizontal_scroll = ttk.Scrollbar(
+            editor_frame, orient=tk.HORIZONTAL
+        )
+        editor_horizontal_scroll.pack(side=tk.BOTTOM, fill=tk.X)
         self.editor = tk.Text(
             editor_body,
             wrap=tk.NONE,
@@ -387,12 +432,14 @@ class AssemblyWorkbench:
             autoseparators=True,
             font=("monospace", 12),
             yscrollcommand=self._editor_yview,
+            xscrollcommand=editor_horizontal_scroll.set,
             padx=8,
             pady=6,
         )
         self.editor.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.editor_scroll = editor_scroll
         editor_scroll.configure(command=self.editor.yview)
+        editor_horizontal_scroll.configure(command=self.editor.xview)
         self.editor.bind("<<Modified>>", self._on_edit)
         self.editor.bind("<KeyRelease>", self._on_editor_key_release)
         self.editor.bind("<Return>", self._insert_newline_with_indent)
@@ -409,9 +456,7 @@ class AssemblyWorkbench:
         state_frame = ttk.Frame(right)
 
         state_top = ttk.Panedwindow(state_frame, orient=tk.HORIZONTAL)
-        registers_frame = ttk.LabelFrame(
-            state_top, text="Registers — Xn: 64-bit, Wn: low 32 bits"
-        )
+        registers_frame = ttk.LabelFrame(state_top, text="Registers")
         register_controls = ttk.Frame(registers_frame)
         register_controls.pack(side=tk.TOP, fill=tk.X, padx=4, pady=3)
         ttk.Label(register_controls, text="Format").pack(side=tk.LEFT)
@@ -434,19 +479,25 @@ class AssemblyWorkbench:
         self.register_filter.trace_add("write", lambda *_args: self._render_registers())
         register_scroll = ttk.Scrollbar(registers_frame, orient=tk.VERTICAL)
         register_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        register_horizontal_scroll = ttk.Scrollbar(
+            registers_frame, orient=tk.HORIZONTAL
+        )
+        register_horizontal_scroll.pack(side=tk.BOTTOM, fill=tk.X)
         self.registers = ttk.Treeview(
             registers_frame,
             columns=("name", "value"),
             show="headings",
             yscrollcommand=register_scroll.set,
+            xscrollcommand=register_horizontal_scroll.set,
             height=15,
         )
         self.registers.heading("name", text="Register")
         self.registers.heading("value", text="Value")
         self.registers.column("name", width=85, stretch=False)
-        self.registers.column("value", width=190, anchor=tk.W)
+        self.registers.column("value", width=320, anchor=tk.W, stretch=False)
         self.registers.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         register_scroll.configure(command=self.registers.yview)
+        register_horizontal_scroll.configure(command=self.registers.xview)
         self.registers.tag_configure("changed", background="#fff2a8")
         self.flags_label = ttk.Label(registers_frame, text="NZCV: N=? Z=? C=? V=?", padding=(4, 3))
         self.flags_label.pack(side=tk.BOTTOM, fill=tk.X)
@@ -456,22 +507,42 @@ class AssemblyWorkbench:
         memory_frame = ttk.LabelFrame(memory_stack, text="Memory inspector")
         memory_controls = ttk.Frame(memory_frame)
         memory_controls.pack(side=tk.TOP, fill=tk.X, padx=4, pady=3)
-        ttk.Label(memory_controls, text="Address").pack(side=tk.LEFT)
+        ttk.Label(memory_controls, text="Address").grid(
+            row=0, column=0, padx=(0, 3), sticky=tk.W
+        )
         self.memory_address = tk.StringVar(
             value=str(TARGETS[self.target_name]["stack_pointer"])
         )
-        ttk.Entry(memory_controls, textvariable=self.memory_address, width=12).pack(
-            side=tk.LEFT, padx=3
+        ttk.Entry(memory_controls, textvariable=self.memory_address, width=12).grid(
+            row=0, column=1, padx=(0, 5), sticky=tk.W
         )
         self.memory_format = tk.StringVar(value="Bytes")
-        ttk.Combobox(
+        format_picker = ttk.Combobox(
             memory_controls,
             textvariable=self.memory_format,
             values=("Bytes", "32-bit", "64-bit"),
             width=7,
             state="readonly",
-        ).pack(side=tk.LEFT, padx=3)
-        ttk.Button(memory_controls, text="Read", command=self._read_memory).pack(side=tk.LEFT)
+        )
+        ttk.Label(memory_controls, text="Format").grid(
+            row=1, column=0, padx=(0, 3), sticky=tk.W
+        )
+        format_picker.grid(row=1, column=1, padx=(0, 5), sticky=tk.W)
+        ttk.Label(memory_controls, text="Bytes").grid(
+            row=0, column=2, padx=(0, 3), sticky=tk.W
+        )
+        self.memory_read_size = tk.StringVar(value="128")
+        ttk.Spinbox(
+            memory_controls,
+            textvariable=self.memory_read_size,
+            from_=1,
+            to=MAX_MEMORY_READ_BYTES,
+            increment=16,
+            width=7,
+        ).grid(row=0, column=3, padx=(0, 5), sticky=tk.W)
+        ttk.Button(memory_controls, text="Read", command=self._read_memory).grid(
+            row=1, column=2, columnspan=2, sticky=tk.W
+        )
         stack_scroll = ttk.Scrollbar(memory_frame, orient=tk.VERTICAL)
         stack_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         memory_horizontal_scroll = ttk.Scrollbar(
@@ -520,10 +591,25 @@ class AssemblyWorkbench:
         right.add(state_frame, weight=3)
 
         output_frame = ttk.Frame(right)
+        debug_controls = ttk.Frame(output_frame, padding=(4, 3))
+        debug_controls.pack(side=tk.TOP, fill=tk.X)
+        ttk.Button(
+            debug_controls, text="Continue", command=self._continue_debugging
+        ).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(
+            debug_controls, text="Pause", command=self._pause_debugging
+        ).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(
+            debug_controls, text="Stop", command=self.stop_execution
+        ).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(
+            debug_controls, text="Breakpoint…", command=self._add_location_breakpoint
+        ).pack(side=tk.LEFT)
         self.output_tabs = ttk.Notebook(output_frame)
         self.build_output = self._add_output_tab("Build")
         self.program_output = self._add_output_tab("Program")
         self.debug_output = self._add_output_tab("Debugger")
+        self._build_gdb_console_tab()
         self.disassembly_output = self._add_output_tab("Disassembly")
         self._build_terminal_tab()
         self.output_tabs.pack(fill=tk.BOTH, expand=True)
@@ -628,8 +714,15 @@ class AssemblyWorkbench:
             borderwidth=0,
         )
         scrollbar = ttk.Scrollbar(pane, orient=tk.VERTICAL, command=output.yview)
-        output.configure(yscrollcommand=scrollbar.set)
+        horizontal_scrollbar = ttk.Scrollbar(
+            pane, orient=tk.HORIZONTAL, command=output.xview
+        )
+        output.configure(
+            yscrollcommand=scrollbar.set,
+            xscrollcommand=horizontal_scrollbar.set,
+        )
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        horizontal_scrollbar.pack(side=tk.BOTTOM, fill=tk.X)
         output.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         output.bind(
             "<KeyPress>",
@@ -1011,6 +1104,40 @@ class AssemblyWorkbench:
             text.tag_bind("source_error", "<Button-1>", self._jump_to_build_error)
         return text
 
+    def _build_gdb_console_tab(self) -> None:
+        frame = ttk.Frame(self.output_tabs)
+        self.gdb_console_output = tk.Text(
+            frame, wrap=tk.NONE, height=9, font=("monospace", 10), state=tk.DISABLED
+        )
+        vertical_scroll = ttk.Scrollbar(
+            frame, orient=tk.VERTICAL, command=self.gdb_console_output.yview
+        )
+        horizontal_scroll = ttk.Scrollbar(
+            frame, orient=tk.HORIZONTAL, command=self.gdb_console_output.xview
+        )
+        self.gdb_console_output.configure(
+            yscrollcommand=vertical_scroll.set,
+            xscrollcommand=horizontal_scroll.set,
+        )
+        vertical_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        horizontal_scroll.pack(side=tk.BOTTOM, fill=tk.X)
+        self.gdb_console_output.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        controls = ttk.Frame(frame, padding=(4, 3))
+        controls.pack(side=tk.BOTTOM, fill=tk.X)
+        self.gdb_console_entry = ttk.Entry(controls)
+        self.gdb_console_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+        self.gdb_console_entry.bind("<Return>", self._submit_gdb_console_command)
+        self.gdb_console_entry.bind(
+            "<Up>", lambda event: self._move_gdb_console_history(event, -1)
+        )
+        self.gdb_console_entry.bind(
+            "<Down>", lambda event: self._move_gdb_console_history(event, 1)
+        )
+        ttk.Button(
+            controls, text="Send", command=self._submit_gdb_console_command
+        ).pack(side=tk.RIGHT)
+        self.output_tabs.add(frame, text="GDB Console")
+
     def _apply_theme(self) -> None:
         self.colors = THEME_COLORS[self.theme]
         self.root.configure(background=self.colors["background"])
@@ -1172,6 +1299,7 @@ class AssemblyWorkbench:
             self.build_output,
             self.program_output,
             self.debug_output,
+            self.gdb_console_output,
             self.disassembly_output,
             *(session.output for session in self.terminal_sessions.values()),
         ):
@@ -1208,6 +1336,7 @@ class AssemblyWorkbench:
             self.build_output,
             self.program_output,
             self.debug_output,
+            self.gdb_console_output,
             self.disassembly_output,
             *(session.output for session in self.terminal_sessions.values()),
         ):
@@ -1217,6 +1346,10 @@ class AssemblyWorkbench:
     def _change_target(self, _event: tk.Event | None = None) -> None:
         selected = self.target_var.get()
         if selected == self.target_name:
+            return
+        if self.source_path is None and self.binary_path is not None:
+            self.target_var.set(self.target_name)
+            self.status.configure(text="The target is determined by the opened executable.")
             return
         old_stack_pointer = TARGETS[self.target_name]["stack_pointer"]
         self.stop_execution()
@@ -1240,7 +1373,11 @@ class AssemblyWorkbench:
             link_libc=self.link_libc_var.get(),
             register_filter=self.register_filter.get(),
             recent_files=self.recent_files[:RECENT_FILE_LIMIT],
-            last_file=str(self.source_path) if self.source_path else self.last_file,
+            last_file=(
+                str(self.source_path or self.binary_path)
+                if self.source_path or self.binary_path
+                else self.last_file
+            ),
             window_geometry=self.root.geometry(),
         )
         try:
@@ -1293,7 +1430,7 @@ class AssemblyWorkbench:
     def show_recent_files(self) -> None:
         existing = [path for path in self.recent_files if Path(path).is_file()]
         if not existing:
-            messagebox.showinfo("Recent files", "No recent source files found.", parent=self.root)
+            messagebox.showinfo("Recent files", "No recent files found.", parent=self.root)
             return
         window = tk.Toplevel(self.root)
         window.title("Recent files")
@@ -1319,7 +1456,7 @@ class AssemblyWorkbench:
                 if not self._may_discard_or_save():
                     return
                 self._cancel_autosave()
-                self._load_source(Path(existing[selection[0]]))
+                self._load_file(Path(existing[selection[0]]))
                 window.destroy()
 
         listing.bind("<Double-Button-1>", open_selected)
@@ -1508,6 +1645,32 @@ class AssemblyWorkbench:
             self._insert_breakpoint(line)
         self._draw_line_numbers()
 
+    def _add_location_breakpoint(self) -> None:
+        location = simpledialog.askstring(
+            "Set breakpoint",
+            "Function, label, or address (for example: main or *0x400800)",
+            parent=self.root,
+        )
+        if location is not None:
+            self._insert_location_breakpoint(location)
+
+    def _insert_location_breakpoint(self, location: str) -> None:
+        location = location.strip()
+        if not location or "\n" in location or "\r" in location:
+            self.status.configure(text="Enter a single-line GDB breakpoint location.")
+            return
+        if self.gdb is None or self.gdb.poll() is not None:
+            self.status.configure(
+                text="Start a Build + Debug session before setting breakpoints."
+            )
+            return
+        token = self._send_gdb(
+            f"-break-insert {self._mi_quote(location)}",
+            action=("break_insert_location", location),
+        )
+        if token is not None:
+            self.status.configure(text=f"Setting breakpoint at {location}…")
+
     def _insert_breakpoint(self, line: int) -> None:
         if (
             self.source_path is None
@@ -1581,15 +1744,32 @@ class AssemblyWorkbench:
         self.root.bind("<Control-y>", lambda _event: self._redo())
         self.root.bind("<Control-Shift-Z>", lambda _event: self._redo())
 
+    def _load_file(self, path: Path) -> None:
+        try:
+            with path.open("rb") as selected_file:
+                is_elf = selected_file.read(4) == b"\x7fELF"
+        except OSError as exc:
+            self.status.configure(text=f"Open failed: {exc}")
+            return
+        if is_elf:
+            self._load_binary(path)
+        else:
+            self._load_source(path)
+
     def _load_source(self, path: Path) -> None:
         try:
             content = path.read_text(encoding="utf-8")
         except OSError as exc:
             self.status.configure(text=f"Open failed: {exc}")
             return
+        except UnicodeError as exc:
+            self.status.configure(text=f"Open failed: file is not UTF-8 text: {exc}")
+            return
+        self.binary_path = None
         self._clear_breakpoints()
         self._set_current_source_line(None)
         self.source_path = path
+        self.editor.configure(state=tk.NORMAL)
         self.editor.delete("1.0", tk.END)
         self.editor.insert("1.0", content)
         self.editor.edit_modified(False)
@@ -1599,6 +1779,60 @@ class AssemblyWorkbench:
         self._update_path_label()
         self.status.configure(text="Ready — changes are autosaved")
         self._remember_file(path)
+
+    def _load_binary(self, path: Path) -> None:
+        try:
+            target_name = detect_elf_target(path)
+        except (OSError, ValueError) as exc:
+            self.status.configure(text=f"Could not open executable: {exc}")
+            return
+        self.stop_execution()
+        self._cancel_autosave()
+        self._clear_breakpoints()
+        self._set_current_source_line(None)
+        self.source_path = None
+        self.binary_path = path
+        self.target_name = target_name
+        self.target_var.set(target_name)
+        self.memory_address.set(str(TARGETS[target_name]["stack_pointer"]))
+        self.editor.configure(state=tk.NORMAL)
+        self.editor.delete("1.0", tk.END)
+        self.editor.insert(
+            "1.0",
+            f"Precompiled ELF executable loaded:\n{path}\n\n"
+            "Static disassembly is available in the Disassembly tab.\n"
+            "Use Run or Build + Debug to execute it under QEMU.\n",
+        )
+        self.editor.configure(state=tk.DISABLED)
+        self.editor.edit_modified(False)
+        self.is_dirty = False
+        self._highlight_syntax()
+        self._draw_line_numbers()
+        self._update_path_label()
+        self._remember_file(path)
+        self.output_tabs.select(self.disassembly_output.master)
+        self._set_text(self.disassembly_output, "Disassembling executable…\n")
+        self.status.configure(text=f"Analyzing {path.name} ({target_name})…")
+        threading.Thread(
+            target=self._disassemble_binary, args=(path, target_name), daemon=True
+        ).start()
+
+    def _disassemble_binary(self, path: Path, target_name: str) -> None:
+        try:
+            result = subprocess.run(
+                [str(TARGETS[target_name]["objdump"]), "-d", "-C", "--wide", str(path)],
+                cwd=path.parent,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            output = result.stdout + result.stderr
+            self.events.put(
+                ("binary_disassembly_done", path, result.returncode, output)
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.events.put(("binary_disassembly_done", path, 1, f"{exc}\n"))
 
     def _may_discard_or_save(self) -> bool:
         if not self.is_dirty:
@@ -1615,7 +1849,11 @@ class AssemblyWorkbench:
         return self.save_file() if answer else True
 
     def _update_path_label(self) -> None:
-        shown = str(self.source_path) if self.source_path else "Untitled"
+        shown = (
+            str(self.source_path or self.binary_path)
+            if self.source_path or self.binary_path
+            else "Untitled"
+        )
         self.path_label.configure(text=shown)
         dirty_marker = " *" if self.is_dirty else ""
         self.root.title(f"Assembly Workbench [{self.target_name}] — {shown}{dirty_marker}")
@@ -1627,6 +1865,8 @@ class AssemblyWorkbench:
         self._clear_breakpoints()
         self._set_current_source_line(None)
         self.source_path = None
+        self.binary_path = None
+        self.editor.configure(state=tk.NORMAL)
         self.editor.delete("1.0", tk.END)
         self.editor.edit_modified(False)
         self.is_dirty = False
@@ -1638,15 +1878,21 @@ class AssemblyWorkbench:
     def open_file(self) -> None:
         filename = filedialog.askopenfilename(
             parent=self.root,
-            filetypes=(("AArch64 assembly", "*.s *.S *.asm"), ("All files", "*")),
+            filetypes=(
+                ("Assembly and ELF executables", "*.s *.S *.asm *.out *.elf"),
+                ("All files", "*"),
+            ),
         )
         if filename:
             if not self._may_discard_or_save():
                 return
             self._cancel_autosave()
-            self._load_source(Path(filename).resolve())
+            self._load_file(Path(filename).resolve())
 
     def save_file(self) -> bool:
+        if self.source_path is None and self.binary_path is not None:
+            self.status.configure(text="Precompiled executables cannot be edited or saved.")
+            return False
         if self.source_path is None:
             filename = filedialog.asksaveasfilename(
                 parent=self.root,
@@ -1785,12 +2031,23 @@ class AssemblyWorkbench:
         find_entry.focus_set()
 
     def build(self) -> None:
+        if self.source_path is None and self.binary_path is not None:
+            self.status.configure(
+                text="The opened executable is already built; use Run or Build + Debug."
+            )
+            return
         self._build_source(debug_after=False, run_after=False)
 
     def build_and_debug(self) -> None:
+        if self.source_path is None and self.binary_path is not None:
+            self._start_debugger(self.binary_path, self.target_name)
+            return
         self._build_source(debug_after=True, run_after=False)
 
     def run(self) -> None:
+        if self.source_path is None and self.binary_path is not None:
+            self._start_run(self.binary_path, self.target_name)
+            return
         self._build_source(debug_after=False, run_after=True)
 
     def _build_source(self, debug_after: bool, run_after: bool) -> None:
@@ -1940,6 +2197,8 @@ class AssemblyWorkbench:
         self.pending_gdb_actions.clear()
         self.disassembly_capture_token = None
         self.disassembly_capture.clear()
+        self.console_capture_token = None
+        self.console_capture.clear()
         self.register_raw_values.clear()
         self.changed_registers.clear()
         self._render_registers()
@@ -1949,7 +2208,8 @@ class AssemblyWorkbench:
         self._set_text(
             self.stack,
             "Waiting for GDB to stop.\n"
-            "The inspector will read 128 bytes from the stack pointer automatically.",
+            "The Memory inspector will read its configured byte count from the "
+            "stack pointer automatically.",
         )
         self._set_text(
             self.stack_view,
@@ -2076,6 +2336,86 @@ class AssemblyWorkbench:
             return None
         return token
 
+    def _submit_gdb_console_command(
+        self, _event: tk.Event | None = None
+    ) -> str:
+        command = self.gdb_console_entry.get().strip()
+        if not command:
+            return "break"
+        if "\n" in command or "\r" in command:
+            self.status.configure(text="The GDB console accepts one command per line.")
+            return "break"
+        self._append(self.gdb_console_output, f"(gdb) {command}\n")
+        if not self.gdb_console_history or self.gdb_console_history[-1] != command:
+            self.gdb_console_history.append(command)
+            self.gdb_console_history = self.gdb_console_history[-100:]
+        self.gdb_console_history_index = len(self.gdb_console_history)
+        command_name = command.casefold().split(maxsplit=1)[0]
+        if (
+            self.gdb is not None
+            and self.gdb.poll() is None
+            and command_name in ("continue", "c")
+        ):
+            self.gdb_console_entry.delete(0, tk.END)
+            self._append(
+                self.gdb_console_output,
+                "Running one instruction at a time; use Pause to stop.\n",
+            )
+            self._continue_debugging()
+            return "break"
+        if (
+            self.gdb is not None
+            and self.gdb.poll() is None
+            and command_name == "interrupt"
+        ):
+            self.gdb_console_entry.delete(0, tk.END)
+            self._pause_debugging()
+            return "break"
+        self.console_capture.clear()
+        token = self._send_gdb(
+            f"-interpreter-exec console {self._mi_quote(command)}",
+            action=("console", command),
+        )
+        if token is not None:
+            self.console_capture_token = token
+            self.status.configure(text=f"GDB: {command}")
+        else:
+            self._append(
+                self.gdb_console_output,
+                "Command was not sent; start a Build + Debug session first.\n",
+            )
+        self.gdb_console_entry.delete(0, tk.END)
+        return "break"
+
+    def _move_gdb_console_history(self, _event: tk.Event, direction: int) -> str:
+        if not self.gdb_console_history:
+            return "break"
+        self.gdb_console_history_index = max(
+            0,
+            min(
+                len(self.gdb_console_history),
+                self.gdb_console_history_index + direction,
+            ),
+        )
+        self.gdb_console_entry.delete(0, tk.END)
+        if self.gdb_console_history_index < len(self.gdb_console_history):
+            self.gdb_console_entry.insert(
+                0, self.gdb_console_history[self.gdb_console_history_index]
+            )
+        return "break"
+
+    def _finish_gdb_console_command(self, error: str | None = None) -> None:
+        output = "".join(self.console_capture)
+        self.console_capture.clear()
+        self.console_capture_token = None
+        if output:
+            self._append(self.gdb_console_output, output)
+        if error is not None:
+            self._append(self.gdb_console_output, f"GDB error: {error}\n")
+            self.status.configure(text="GDB command failed — see GDB Console")
+        elif not output:
+            self._append(self.gdb_console_output, "Command completed.\n")
+
     def _gdb_command(self, command: str) -> None:
         if self._send_gdb(command) is None:
             return
@@ -2095,13 +2435,15 @@ class AssemblyWorkbench:
             return
         self.continue_mode = True
         self.pause_requested = False
-        self.status.configure(text="Running under GDB — Pause stops after the current instruction")
-        if self._send_gdb("-exec-step-instruction") is None:
+        self.status.configure(
+            text="Running under GDB — Pause stops after the current instruction"
+        )
+        if self._send_gdb("-exec-step-instruction", action=("continue",)) is None:
             self.continue_mode = False
 
     def _pause_debugging(self) -> None:
         if not self.continue_mode:
-            self.status.configure(text="Debugger is not running continuously")
+            self.status.configure(text="The debugger is not currently running.")
             return
         self.continue_mode = False
         self.pause_requested = True
@@ -2109,6 +2451,18 @@ class AssemblyWorkbench:
 
     def _read_memory(self, automatic: bool = False) -> None:
         address = self.memory_address.get().strip()
+        size_text = self.memory_read_size.get().strip()
+        if not re.fullmatch(r"[0-9]+", size_text):
+            message = "Memory read size must be a whole number from 1 to 65536 bytes."
+            self._set_text(self.stack, message)
+            self.status.configure(text=message)
+            return
+        size = int(size_text)
+        if not 1 <= size <= MAX_MEMORY_READ_BYTES:
+            message = "Memory read size must be between 1 and 65536 bytes."
+            self._set_text(self.stack, message)
+            self.status.configure(text=message)
+            return
         register_expression = (
             r"\$?(?:sp|wsp|rsp|esp|pc|rip|eip|lr|x\d+|w\d+|r\d+|rax|rbx|rcx|rdx|rsi|rdi|rbp|"
             r"eax|ebx|ecx|edx|esi|edi|ebp|ax|bx|cx|dx|si|di|bp)"
@@ -2137,12 +2491,13 @@ class AssemblyWorkbench:
             return
         mode = self.memory_format.get()
         token = self._send_gdb(
-            f"-data-read-memory-bytes {address} 128",
-            action=("memory", address, mode),
+            f"-data-read-memory-bytes {address} {size}",
+            action=("memory", address, mode, size, automatic),
         )
         if token is not None:
-            self._set_text(self.stack, f"Reading 128 bytes from {address}…")
-            self.status.configure(text=f"Reading memory at {address}…")
+            self._set_text(self.stack, f"Reading {size:,} bytes from {address}…")
+            if not automatic:
+                self.status.configure(text=f"Reading {size:,} bytes from {address}…")
 
     def _read_stack(self) -> None:
         if self.gdb is None:
@@ -2185,6 +2540,8 @@ class AssemblyWorkbench:
         self.pending_gdb_actions.clear()
         self.disassembly_capture_token = None
         self.disassembly_capture.clear()
+        self.console_capture_token = None
+        self.console_capture.clear()
         self.pending_breakpoint_lines.clear()
         self.installed_breakpoints.clear()
 
@@ -2240,6 +2597,7 @@ class AssemblyWorkbench:
                 self._start_reader(qemu, "qemu")
                 self._start_reader(gdb, "gdb")
                 self._send_gdb("-gdb-set mi-async on")
+                self._send_gdb("-gdb-set breakpoint pending on")
                 self._send_gdb(f"-file-exec-and-symbols {self._mi_quote(str(binary))}")
                 self._send_gdb(f"-target-select remote localhost:{port}")
                 self._send_gdb("-data-list-register-names")
@@ -2260,6 +2618,18 @@ class AssemblyWorkbench:
                     self.runner = None
                     self._append(self.program_output, f"\nProgram exited with status {return_code}\n")
                     self.status.configure(text=f"Program exited with status {return_code}")
+            elif kind == "binary_disassembly_done":
+                _, path, return_code, output = event
+                if self.binary_path != path:
+                    continue
+                self._set_text(
+                    self.disassembly_output,
+                    output or "No disassembly was produced by objdump.\n",
+                )
+                if return_code:
+                    self.status.configure(text="Disassembly failed — see Disassembly tab")
+                else:
+                    self.status.configure(text=f"Executable analysis ready: {path.name}")
             elif kind == "terminal_output":
                 _, session_id, output = event
                 self._append_terminal_output(session_id, output)
@@ -2612,6 +2982,8 @@ class AssemblyWorkbench:
                 readable = stripped
             if self.disassembly_capture_token is not None:
                 self.disassembly_capture.append(readable)
+            elif self.console_capture_token is not None:
+                self.console_capture.append(readable)
             elif not self.continue_mode:
                 self._append(self.debug_output, readable)
         elif (
@@ -2634,7 +3006,9 @@ class AssemblyWorkbench:
                 "location-reached",
             }
             if self.continue_mode and stop_reason not in terminal_reasons:
-                self._send_gdb("-exec-step-instruction")
+                self._send_gdb(
+                    "-exec-step-instruction", action=("continue",)
+                )
                 return
             self.continue_mode = False
             was_pause_requested = self.pause_requested
@@ -2667,9 +3041,24 @@ class AssemblyWorkbench:
         action = self.pending_gdb_actions.pop(token, None) if token else None
         if result_class == "error":
             self._append(self.debug_output, f"GDB error: {result}\n")
-            if action and action[0] == "break_insert":
+            if action is None:
+                self.status.configure(text="GDB reported an error — see Debugger output")
+            elif action[0] == "break_insert":
                 self.pending_breakpoint_lines.discard(action[1])
-            if action and action[0] == "memory":
+                self.status.configure(
+                    text=f"Could not set source breakpoint at line {action[1]}"
+                )
+            elif action[0] == "break_insert_location":
+                self.status.configure(text=f"Could not set breakpoint at {action[1]}")
+            elif action[0] == "console":
+                command_name = action[1].casefold().split(maxsplit=1)[0]
+                if command_name in ("continue", "c"):
+                    self.continue_mode = False
+                self._finish_gdb_console_command(result)
+            elif action[0] == "continue":
+                self.continue_mode = False
+                self.status.configure(text=f"Could not continue stepping: {result}")
+            elif action[0] == "memory":
                 self._append(self.debug_output, f"Memory read failed: {result}\n")
                 self._set_text(
                     self.stack,
@@ -2678,14 +3067,15 @@ class AssemblyWorkbench:
                     "it must point to mapped, readable memory.\n"
                     f"GDB details: {result}",
                 )
-                self.status.configure(
-                    text=f"Memory read failed at {action[1]} — check that it is a valid pointer"
-                )
-            elif action and action[0] == "stack":
+                if not action[4]:
+                    self.status.configure(
+                        text=f"Memory read failed at {action[1]} — check that it is a valid pointer"
+                    )
+            elif action[0] == "stack":
                 self._append(self.debug_output, f"Stack read failed: {result}\n")
                 self._set_text(self.stack_view, f"Could not read the stack at {action[1]}.\n{result}")
                 self.status.configure(text="Stack read failed — see Debugger output")
-            elif action and action[0] == "disassembly":
+            elif action[0] == "disassembly":
                 self.disassembly_capture_token = None
                 self.disassembly_capture.clear()
                 self._set_text(
@@ -2719,17 +3109,40 @@ class AssemblyWorkbench:
             source_line = re.search(r'(?:^|,)line="(\d+)"', frame)
             source_file = re.search(r'(?:^|,)(?:fullname|file)="((?:\\.|[^"])*)"', frame)
             if source_line:
-                filename = self.source_path.name if source_file is None or self.source_path is None else source_file.group(1)
+                if source_file is None:
+                    filename = self.source_path.name if self.source_path is not None else ""
+                else:
+                    filename = source_file.group(1)
                 try:
                     filename = json.loads(f'"{filename}"')
                 except json.JSONDecodeError:
                     pass
-                if self.source_path is None or Path(filename).name == self.source_path.name:
+                if self.source_path is not None and (
+                    source_file is None or Path(filename).name == self.source_path.name
+                ):
                     self._set_current_source_line(int(source_line.group(1)))
                 else:
                     self._set_current_source_line(None)
 
     def _handle_gdb_action(self, action: tuple, result: str) -> None:
+        if action[0] == "console":
+            self._finish_gdb_console_command()
+            return
+        if action[0] == "break_insert_location":
+            breakpoint = re.search(r'bkpt=\{number="([^"]+)"', result)
+            if breakpoint is None:
+                self._append(
+                    self.debug_output,
+                    f"GDB did not confirm a breakpoint at {action[1]}.\n",
+                )
+                self.status.configure(text="GDB did not confirm the breakpoint")
+                return
+            self._append(
+                self.debug_output,
+                f"Breakpoint {breakpoint.group(1)} set at {action[1]}.\n",
+            )
+            self.status.configure(text=f"Breakpoint set at {action[1]}")
+            return
         if action[0] == "disassembly":
             output = "".join(self.disassembly_capture)
             self.disassembly_capture.clear()
@@ -2755,12 +3168,14 @@ class AssemblyWorkbench:
             if memory_match:
                 try:
                     memory = self._parse_mi_array(memory_match.group(1))
-                    self._show_memory(memory, action[2])
-                    if memory:
+                    bytes_returned = self._show_memory(
+                        memory, action[2], action[3]
+                    )
+                    if bytes_returned and not action[4]:
                         self.status.configure(
-                            text=f"Memory read complete — {action[2]} from {action[1]}"
+                            text=f"Read {bytes_returned:,} bytes from {action[1]}"
                         )
-                    else:
+                    elif not bytes_returned:
                         self.status.configure(text="GDB returned no readable memory")
                 except (json.JSONDecodeError, ValueError) as exc:
                     self._append(self.debug_output, f"Could not parse memory from GDB: {exc}\n")
@@ -2895,11 +3310,15 @@ class AssemblyWorkbench:
             return f"0b{integer:0{bits}b}"
         return f"0x{integer:0{bits // 4}x}"
 
-    def _show_memory(self, memory: list[dict[str, str]], mode: str) -> None:
+    def _show_memory(
+        self, memory: list[dict[str, str]], mode: str, requested_size: int
+    ) -> int:
         rows: list[str] = []
+        bytes_returned = 0
         for block in memory:
             address = int(block.get("begin", "0"), 16)
             contents = bytes.fromhex(block.get("contents", ""))
+            bytes_returned += len(contents)
             for offset in range(0, len(contents), 16):
                 chunk = contents[offset : offset + 16]
                 if mode == "Bytes":
@@ -2912,25 +3331,47 @@ class AssemblyWorkbench:
                 for position in range(0, len(chunk) - width + 1, width):
                     word = int.from_bytes(chunk[position : position + width], "little")
                     values.append(f"0x{word:0{width * 2}x}")
+                remainder = chunk[len(chunk) - len(chunk) % width :]
+                if remainder:
+                    values.append(f"tail={remainder.hex()}")
                 rows.append(f"0x{address + offset:016x}  {' '.join(values)}")
-        output = f"{mode} — little-endian, 128 bytes\n"
+        size_label = (
+            f"{bytes_returned:,} bytes"
+            if bytes_returned == requested_size
+            else f"{bytes_returned:,} of {requested_size:,} bytes"
+        )
+        output = f"{mode} — little-endian, {size_label}\n"
         output += "\n".join(rows) if rows else "No readable bytes were returned."
         self._set_text(self.stack, output + ("\n" if rows else ""))
+        return bytes_returned
 
     def _show_stack(self, memory: list[dict[str, str]]) -> None:
         rows: list[str] = []
+        bytes_returned = 0
+        words_returned = 0
         for block in memory:
             address = int(block.get("begin", "0"), 16)
             contents = bytes.fromhex(block.get("contents", ""))
+            bytes_returned += len(contents)
             for offset in range(0, len(contents), 16):
                 chunk = contents[offset : offset + 16]
+                complete_word_bytes = len(chunk) - len(chunk) % 4
                 words = [
                     f"0x{int.from_bytes(chunk[position : position + 4], 'little'):08x}"
-                    for position in range(0, len(chunk) - 3, 4)
+                    for position in range(0, complete_word_bytes, 4)
                 ]
+                words_returned += len(words)
+                remainder = chunk[complete_word_bytes:]
+                if remainder:
+                    words.append(f"tail={remainder.hex()}")
                 if words:
                     rows.append(f"0x{address + offset:016x}  {' '.join(words)}")
-        output = "32 x 32-bit words from the current stack pointer\n"
+        size_label = (
+            "32 x 32-bit words"
+            if words_returned == 32 and bytes_returned == 128
+            else f"{words_returned} of 32 32-bit words ({bytes_returned} of 128 bytes)"
+        )
+        output = f"{size_label} from the current stack pointer\n"
         output += "\n".join(rows) if rows else "No readable stack words were returned."
         self._set_text(self.stack_view, output + ("\n" if rows else ""))
 
